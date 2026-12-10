@@ -1,4 +1,4 @@
-import { fetchJson, isNetworkFailure, readError } from "@/lib/http";
+import { fetchJson } from "@/lib/http";
 
 export type UploadResult = {
   id: string;
@@ -33,59 +33,14 @@ export function formatBytes(n: number): string {
   return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
 }
 
-let streamingCache: boolean | null = null;
-
-/**
- * Safari and Firefox reject streaming upload bodies. Probe once with a
- * throwaway Request (never sent) and remember the answer.
- */
-export function supportsStreamingUpload(): boolean {
-  if (streamingCache === null) {
-    try {
-      new Request("https://localhost/", {
-        method: "POST",
-        body: new ReadableStream(),
-        duplex: "half",
-      } as RequestInit & { duplex: "half" });
-      streamingCache = true;
-    } catch {
-      streamingCache = false;
-    }
-  }
-  return streamingCache;
-}
-
 type Headers = Record<string, string>;
 
-function uploadStreamed(
-  file: File,
-  target: string,
-  headers: Headers,
-  onProgress: (sent: number) => void,
-  signal?: AbortSignal,
-): Promise<UploadResult> {
-  let sent = 0;
-  const counter = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      sent += chunk.byteLength;
-      onProgress(sent);
-      controller.enqueue(chunk);
-    },
-  });
-  const init: RequestInit & { duplex: "half" } = {
-    method: "POST",
-    headers,
-    body: file.stream().pipeThrough(counter),
-    duplex: "half",
-    signal,
-  };
-  return finishUpload(fetch(target, init));
-}
-
 /**
- * Fallback for engines without upload streaming. The File (or its slice)
- * goes as one body with real progress events. The offset shifts progress
- * so bars always show total bytes, never just this attempt's.
+ * The one upload transport. Fetch upload streaming only works over HTTP/2,
+ * and Drift serves plain HTTP/1.1 on the LAN, so Chrome rejects it with
+ * ERR_ALPN_NEGOTIATION_FAILED. XHR sends the File (or its slice) straight
+ * from disk without buffering it, and gives real progress events. The
+ * offset shifts progress so bars always show total bytes.
  */
 function uploadXhr(
   body: Blob,
@@ -128,12 +83,6 @@ function uploadXhr(
     xhr.onabort = () => reject(new DOMException("Aborted", "AbortError"));
     xhr.send(body);
   });
-}
-
-async function finishUpload(res: Promise<Response>): Promise<UploadResult> {
-  const done = await res;
-  if (!done.ok) throw new Error(await readError(done, "Upload failed"));
-  return (await done.json()) as UploadResult;
 }
 
 export type ResumeProbe = {
@@ -203,31 +152,5 @@ export async function uploadFile(
     "x-drift-offset": String(offset),
     ...(opts?.grant ? { "x-drift-grant": opts.grant } : {}),
   };
-  const shifted = (n: number) => onProgress(offset + n);
-
-  if (!supportsStreamingUpload()) {
-    return uploadXhr(offset > 0 ? file.slice(offset) : file, target, headers, offset, shifted, opts?.signal);
-  }
-  let streamed = 0;
-  try {
-    const source = offset > 0 ? file.slice(offset) : file;
-    const counter = new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        streamed += chunk.byteLength;
-        shifted(streamed);
-        controller.enqueue(chunk);
-      },
-    });
-    const init: RequestInit & { duplex: "half" } = {
-      method: "POST",
-      headers,
-      body: source.stream().pipeThrough(counter),
-      duplex: "half",
-      signal: opts?.signal,
-    };
-    return await finishUpload(fetch(target, init));
-  } catch (err) {
-    if (streamed > 0 || !isNetworkFailure(err)) throw err;
-    return uploadXhr(offset > 0 ? file.slice(offset) : file, target, headers, offset, shifted, opts?.signal);
-  }
+  return uploadXhr(offset > 0 ? file.slice(offset) : file, target, headers, offset, onProgress, opts?.signal);
 }

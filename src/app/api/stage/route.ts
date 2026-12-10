@@ -36,6 +36,7 @@ export async function POST(req: NextRequest) {
     return err instanceof ResumeError ? fail(err.message, err.status) : fail("Couldn't start staging.", 500);
   }
 
+  const started = Date.now();
   console.log(`[stage ${key}] receiving "${opened.filename}" (${declared} bytes, from ${offset})`);
   const onBytes = (sessionBytes: number) => noteProgress(stageDir(), key, offset + sessionBytes);
 
@@ -57,7 +58,15 @@ export async function POST(req: NextRequest) {
     return err instanceof ResumeError ? fail(err.message, err.status) : fail("Couldn't finish staging.", 500);
   }
   return NextResponse.json(
-    { stageId: key, pickupPath: `/pickup/${key}`, expiresAt: Date.now() + STAGE_TTL_MS },
+    {
+      id: key,
+      filename: opened.filename,
+      bytes: declared,
+      ms: Date.now() - started,
+      stageId: key,
+      pickupPath: `/pickup/${key}`,
+      expiresAt: Date.now() + STAGE_TTL_MS,
+    },
     { status: 201 },
   );
 }
